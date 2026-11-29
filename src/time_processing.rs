@@ -1,4 +1,4 @@
-use std::{thread::sleep, time::Duration};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{template::Template, Mode};
 use rand::seq::SliceRandom;
@@ -145,18 +145,87 @@ pub(crate) fn render(mode: Mode, template: &Template, time: Time, addendum: bool
     }
 }
 
-// Technically there are a bunch of edgecases, where we miss to print a new text on the minute,
-// but those should be pretty rare so we accept to have a delay of maximum one minute
-pub(crate) fn run_loop(mode: Mode, template: &Template, addendum: bool) -> ! {
-    let mut last = None;
+#[cfg(target_os = "linux")]
+fn wait_until(next: SystemTime) {
+    use rustix::{
+        io::{read, Errno},
+        time::{
+            timerfd_create, timerfd_settime, Itimerspec, TimerfdClockId, TimerfdFlags,
+            TimerfdTimerFlags, Timespec,
+        },
+    };
+
+    let d = next.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let fd = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::CLOEXEC).unwrap();
+    timerfd_settime(
+        &fd,
+        TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET,
+        &Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: d.as_secs().cast_signed(),
+                tv_nsec: d.subsec_nanos().into(),
+            },
+        },
+    )
+    .unwrap();
+
+    let mut buf = [0u8; 8];
     loop {
-        let now = OffsetDateTime::now_local().unwrap();
-        let key = (now.hour(), now.minute());
-        if last != Some(key) {
-            println!("{}", render(mode, template, now.time(), addendum));
-            last = Some(key);
+        match read(&fd, &mut buf) {
+            // Deadline reached (also fires post-resume), or the clock was set: caller redraws.
+            Ok(_) | Err(Errno::CANCELED) => return,
+            Err(Errno::INTR) => {} // interrupted by a signal: wait again
+            Err(e) => panic!("timerfd: {e}"),
         }
-        let into_minute = Duration::new(u64::from(now.second()), now.nanosecond());
-        sleep(Duration::from_secs(60).checked_sub(into_minute).unwrap() + Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_until(next: SystemTime) {
+    // Portable fallback: coarse polling of the wall clock.
+    while let Ok(rem) = next.duration_since(SystemTime::now()) {
+        sleep(rem.min(Duration::from_secs(5)));
+    }
+}
+
+const COOLDOWN: Duration = Duration::from_secs(30);
+const SLACK: Duration = Duration::from_millis(50);
+const ON_TIME: Duration = Duration::from_secs(1);
+
+fn next_deadline(drawn: SystemTime, first: bool) -> SystemTime {
+    let since_epoch = drawn.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let into_min = Duration::from_millis((since_epoch.as_millis() % 60_000) as u64);
+    let to_boundary = Duration::from_secs(60).checked_sub(into_min).unwrap();
+
+    // One-shot: only the first line after (re)start may skip a too-close boundary.
+    if first && to_boundary < COOLDOWN {
+        drawn + to_boundary + Duration::from_secs(30)
+    } else {
+        drawn + to_boundary
+    }
+}
+
+pub(crate) fn run_loop(mode: Mode, template: &Template, addendum: bool) -> ! {
+    let mut first = true;
+    loop {
+        let drawn = SystemTime::now();
+        let local = OffsetDateTime::now_local().unwrap();
+        println!("{}", render(mode, template, local.time(), addendum));
+
+        let next = next_deadline(drawn, first);
+        first = false;
+        wait_until(next + SLACK);
+
+        // Woke late (resume) or early (clock stepped back): restart the sequence.
+        let on_time = SystemTime::now()
+            .duration_since(next)
+            .is_ok_and(|d| d < ON_TIME);
+        if !on_time {
+            first = true;
+        }
     }
 }

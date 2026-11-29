@@ -11,5 +11,6 @@ edition = "2021"
 clap = { version = "4.0.0", features = ["cargo"] } 
 rand = "0.8.4"
 ron = "0.8.0"
+rustix = { version = "0.38", features = ["time", "event"] }
 serde = { version = "1.0.104", features = ["derive"] }
 time = { version = "0.3", features = ["local-offset", "formatting", "parsing"]}
